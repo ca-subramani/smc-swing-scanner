@@ -4,7 +4,7 @@ on:
   schedule:
     # London Killzone: 07:00-10:00 UTC (12:30-3:30 PM IST)
     # New York Killzone: 12:00-15:00 UTC (5:30-8:30 PM IST)
-    - cron: '*/15 7-9,12-14 * * 1-5'
+    - cron: '2,17,32,47 7-9,12-14 * * 1-5'
   workflow_dispatch:
 
 jobs:
@@ -28,4 +28,6 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ACCOUNT_BALANCE: ${{ secrets.ACCOUNT_BALANCE }}
+          RISK_PER_TRADE_PCT: ${{ secrets.RISK_PER_TRADE_PCT }}
         run: python main.py
