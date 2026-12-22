@@ -1,10 +1,13 @@
 from __future__ import annotations
+import html
 import sys
 import json
 from data_fetcher import fetch_closed_candles
 from smc_engine import ENTRY_TF, H4_CANDLES, H1_CANDLES, LTF_CANDLES, analyze_setup
 from ai_explainer import explain_signal
 from notifier import send_alert
+
+DIVIDER = "──────────────────"
 
 
 def _fmt_levels(levels: list | None) -> str:
@@ -14,31 +17,76 @@ def _fmt_levels(levels: list | None) -> str:
     return ", ".join(f"{float(x):.2f}" for x in levels[-2:])
 
 
+def _bias_icon(bias: str | None) -> str:
+    if bias == "BULLISH":
+        return "🟢"
+    if bias == "BEARISH":
+        return "🔴"
+    return "⚪"
+
+
 def format_status_update(result: dict, last_price: float) -> str:
-    """Clean, mobile-aligned Telegram HTML dashboard card."""
-    h4 = result.get("h4_bias", {})
-    h1 = result.get("h1_bias", {})
-    diag = result.get("diagnostics", {})
-    pools = diag.get("liquidity_pools", {})
+    """Spacious, non-italic, mobile-aligned Telegram HTML card."""
+    h4 = result.get("h4_bias") or {}
+    h1 = result.get("h1_bias") or {}
+    diag = result.get("diagnostics") or {}
+    pools = diag.get("liquidity_pools") or {}
 
-    tf = result.get("entry_tf", "15min").replace("min", "m")
-    ts = result.get("candle_time_utc", "")[11:16]  # HH:MM only
-    session = result.get("killzone", "N/A")
-
-    h4_icon = "🔴" if h4.get("bias") == "BEARISH" else "🟢"
-    h1_icon = "🔴" if h1.get("bias") == "BEARISH" else "🟢"
+    tf = result.get("entry_tf", "15min").replace("min", "M").upper()
+    ts = result.get("candle_time_utc", "")[11:16] or "--:--"
+    raw_session = result.get("killzone", "N/A")
+    session = "New York" if raw_session == "NewYork" else raw_session
 
     lines = [
-        f"<b>🟡 XAU/USD · {tf} Live Scan</b>",
-        f"<code>{last_price:.2f}</code>  ·  <code>{session}</code>  ·  <code>{ts} UTC</code>",
+        f"<b>🟡  XAU/USD  ·  {tf} SCAN</b>",
         "",
-        "<b>Market Structure</b>",
-        "<blockquote>"
-        f"{h4_icon} <b>4H:</b> <code>{h4.get('bias', 'N/A')}</code> ({h4.get('last_low', '-')} – {h4.get('last_high', '-')})\n"
-        f"{h1_icon} <b>1H:</b> <code>{h1.get('bias', 'N/A')}</code> ({h1.get('last_low', '-')} – {h1.get('last_high', '-')})\n"
-        f"📍 <b>Zone:</b> <code>{diag.get('h1_pd_zone', 'N/A')}</code> ({'Valid ✓' if diag.get('valid_pd_zone') else 'Wait'})"
-        "</blockquote>",
+        DIVIDER,
+        "",
+        "<pre>"
+        f"Price    : {last_price:.2f}\n\n"
+        f"Session  : {html.escape(session)}\n\n"
+        f"Time     : {ts} UTC"
+        "</pre>",
+        "",
+        DIVIDER,
     ]
+
+    # Outside Killzone -> show clean standby schedule instead of empty N/A fields
+    if not h4 and not h1:
+        lines.extend([
+            "",
+            "<b>KILLZONE SCHEDULE (IST)</b>",
+            "",
+            "<pre>"
+            "London   : 12:30 - 3:30 PM\n\n"
+            "New York : 5:30 - 8:30 PM"
+            "</pre>",
+            "",
+            DIVIDER,
+            "",
+            "<b>STATUS</b>",
+            "",
+            "⏸  Scanner on standby until next Killzone.",
+        ])
+        return "\n".join(lines)
+
+    h4_bias = h4.get("bias", "NEUTRAL")
+    h1_bias = h1.get("bias", "NEUTRAL")
+    zone = diag.get("h1_pd_zone", "N/A")
+    zone_tag = "Valid ✓" if diag.get("valid_pd_zone") else "Wait"
+
+    lines.extend([
+        "",
+        "<b>MARKET STRUCTURE</b>",
+        "",
+        f"{_bias_icon(h4_bias)}  <b>4H Bias</b>  ·  <code>{h4_bias}</code>",
+        f"      <code>{h4.get('last_low', '-')}  –  {h4.get('last_high', '-')}</code>",
+        "",
+        f"{_bias_icon(h1_bias)}  <b>1H Bias</b>  ·  <code>{h1_bias}</code>",
+        f"      <code>{h1.get('last_low', '-')}  –  {h1.get('last_high', '-')}</code>",
+        "",
+        f"📍  <b>1H Zone</b>  ·  <code>{zone}</code> ({zone_tag})",
+    ])
 
     if diag:
         brk = diag.get("ltf_structure_break") or "None"
@@ -50,25 +98,36 @@ def format_status_update(result: dict, last_price: float) -> str:
 
         lines.extend([
             "",
-            "<b>SMC / ICT Checklist</b>",
+            DIVIDER,
+            "",
+            "<b>SMC / ICT CHECKLIST</b>",
+            "",
             "<pre>"
-            f"Break : {brk:<8} CISD : {cisd}\n"
-            f"Sweep : {sweep:<8} OB   : {ob}\n"
-            f"FVG   : {fvg:<8} iFVG : {ifvg}"
+            f"Break : {brk:<7} CISD : {cisd}\n\n"
+            f"Sweep : {sweep:<7} OB   : {ob}\n\n"
+            f"FVG   : {fvg:<7} iFVG : {ifvg}"
             "</pre>",
             "",
-            "<b>Liquidity Pools</b>",
+            DIVIDER,
+            "",
+            "<b>LIQUIDITY POOLS</b>",
+            "",
             "<pre>"
-            f"Asian : {pools.get('asian_high', '-')} / {pools.get('asian_low', '-')}\n"
-            f"PDH/L : {pools.get('pdh', '-')} / {pools.get('pdl', '-')}\n"
-            f"EQH   : {_fmt_levels(pools.get('eqh'))}\n"
+            f"Asian : {pools.get('asian_high', '-')} / {pools.get('asian_low', '-')}\n\n"
+            f"PDH/L : {pools.get('pdh', '-')} / {pools.get('pdl', '-')}\n\n"
+            f"EQH   : {_fmt_levels(pools.get('eqh'))}\n\n"
             f"EQL   : {_fmt_levels(pools.get('eql'))}"
             "</pre>",
         ])
 
+    note = html.escape(result.get("note", "Waiting for full textbook confluence."))
     lines.extend([
         "",
-        f"⏳ <i>{result.get('note', 'Waiting for full confluence.')}</i>",
+        DIVIDER,
+        "",
+        "<b>STATUS</b>",
+        "",
+        f"⏳  {note}",
     ])
     return "\n".join(lines)
 
