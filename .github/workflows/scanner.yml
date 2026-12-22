@@ -20,7 +20,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install requests pandas python-dotenv urllib3<2
+        run: pip install requests pandas python-dotenv "urllib3<2"
 
       - name: Run scanner
         env:
