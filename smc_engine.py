@@ -23,8 +23,8 @@ EQ_LEVEL_ATR_TOL = 0.25
 MIN_RR_TP1 = 2.0
 
 # === Risk Management (<1% Daily Cap) ===
-ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE", "1000"))
-RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "0.45"))  # Max 2 trades = 0.90%/day
+ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE") or "1000")
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT") or "0.45")  # Max 2 trades = 0.90%/day
 
 # === Strategy Toggles (True = Enabled, False = Disabled) ===
 ENABLE_STRAT_SWEEP_MSS_FVG = True
