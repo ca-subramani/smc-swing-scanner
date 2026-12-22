@@ -1,0 +1,31 @@
+name: XAUUSD SMC Scanner
+
+on:
+  schedule:
+    # London Killzone: 07:00-10:00 UTC (12:30-3:30 PM IST)
+    # New York Killzone: 12:00-15:00 UTC (5:30-8:30 PM IST)
+    - cron: '*/15 7-9,12-14 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests pandas python-dotenv urllib3<2
+
+      - name: Run scanner
+        env:
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python main.py
