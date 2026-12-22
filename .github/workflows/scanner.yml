@@ -1,11 +1,8 @@
 name: XAUUSD SMC Scanner
 
 on:
-  schedule:
-    # London Killzone: 07:00-10:00 UTC (12:30-3:30 PM IST)
-    # New York Killzone: 12:00-15:00 UTC (5:30-8:30 PM IST)
-    - cron: '*/5 7-9,12-14 * * 1-5'
   workflow_dispatch:
+
 
 jobs:
   scan:
