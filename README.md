@@ -1,0 +1,1 @@
+# smc-swing-scanner
