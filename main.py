@@ -7,38 +7,68 @@ from ai_explainer import explain_signal
 from notifier import send_alert
 
 
+def _fmt_levels(levels: list | None) -> str:
+    """Formats up to 2 recent liquidity levels cleanly without list brackets."""
+    if not levels:
+        return "-"
+    return ", ".join(f"{float(x):.2f}" for x in levels[-2:])
+
+
 def format_status_update(result: dict, last_price: float) -> str:
-    """Builds a concise Telegram status update for every 15m run when no trade triggers."""
+    """Clean, mobile-aligned Telegram HTML dashboard card."""
     h4 = result.get("h4_bias", {})
     h1 = result.get("h1_bias", {})
     diag = result.get("diagnostics", {})
     pools = diag.get("liquidity_pools", {})
 
+    tf = result.get("entry_tf", "15min").replace("min", "m")
+    ts = result.get("candle_time_utc", "")[11:16]  # HH:MM only
+    session = result.get("killzone", "N/A")
+
+    h4_icon = "🔴" if h4.get("bias") == "BEARISH" else "🟢"
+    h1_icon = "🔴" if h1.get("bias") == "BEARISH" else "🟢"
+
     lines = [
-        f"📊 XAU/USD {result.get('entry_tf', '15min')} — Live SMC/ICT Update",
-        f"💰 Price: {last_price:.2f} | 🕒 {result.get('candle_time_utc', '')[:16]} UTC",
-        f"🌍 Session: {result.get('killzone', 'N/A')}",
+        f"<b>🟡 XAU/USD · {tf} Live Scan</b>",
+        f"<code>{last_price:.2f}</code>  ·  <code>{session}</code>  ·  <code>{ts} UTC</code>",
         "",
-        f"🧭 4H Bias: {h4.get('bias', 'N/A')} (H: {h4.get('last_high', '-')} | L: {h4.get('last_low', '-')})",
-        f"🧭 1H Bias: {h1.get('bias', 'N/A')} (H: {h1.get('last_high', '-')} | L: {h1.get('last_low', '-')})",
+        "<b>Market Structure</b>",
+        "<blockquote>"
+        f"{h4_icon} <b>4H:</b> <code>{h4.get('bias', 'N/A')}</code> ({h4.get('last_low', '-')} – {h4.get('last_high', '-')})\n"
+        f"{h1_icon} <b>1H:</b> <code>{h1.get('bias', 'N/A')}</code> ({h1.get('last_low', '-')} – {h1.get('last_high', '-')})\n"
+        f"📍 <b>Zone:</b> <code>{diag.get('h1_pd_zone', 'N/A')}</code> ({'Valid ✓' if diag.get('valid_pd_zone') else 'Wait'})"
+        "</blockquote>",
     ]
 
     if diag:
+        brk = diag.get("ltf_structure_break") or "None"
+        cisd = "✓" if diag.get("cisd_confirmed") else "✗"
+        sweep = "✓" if diag.get("sweep_found") else "✗"
+        ob = "✓" if diag.get("ob_found") else "✗"
+        fvg = "✓" if diag.get("fvg_found") else "✗"
+        ifvg = "✓" if diag.get("ifvg_found") else "✗"
+
         lines.extend([
             "",
-            f"📌 Zone: {diag.get('h1_pd_zone', 'N/A')} ({'Valid ✅' if diag.get('valid_pd_zone') else 'Wait ⏳'})",
-            f"🔄 Break: {diag.get('ltf_structure_break') or 'None'} | CISD: {'✅' if diag.get('cisd_confirmed') else '❌'}",
-            f"💧 Sweep: {'✅' if diag.get('sweep_found') else '❌'} | FVG: {'✅' if diag.get('fvg_found') else '❌'} | iFVG: {'✅' if diag.get('ifvg_found') else '❌'} | OB: {'✅' if diag.get('ob_found') else '❌'}",
+            "<b>SMC / ICT Checklist</b>",
+            "<pre>"
+            f"Break : {brk:<8} CISD : {cisd}\n"
+            f"Sweep : {sweep:<8} OB   : {ob}\n"
+            f"FVG   : {fvg:<8} iFVG : {ifvg}"
+            "</pre>",
             "",
-            f"🎯 Asian H/L: {pools.get('asian_high', '-')} / {pools.get('asian_low', '-')}",
-            f"🎯 PDH / PDL: {pools.get('pdh', '-')} / {pools.get('pdl', '-')}",
+            "<b>Liquidity Pools</b>",
+            "<pre>"
+            f"Asian : {pools.get('asian_high', '-')} / {pools.get('asian_low', '-')}\n"
+            f"PDH/L : {pools.get('pdh', '-')} / {pools.get('pdl', '-')}\n"
+            f"EQH   : {_fmt_levels(pools.get('eqh'))}\n"
+            f"EQL   : {_fmt_levels(pools.get('eql'))}"
+            "</pre>",
         ])
-        if pools.get("eqh") or pools.get("eql"):
-            lines.append(f"🎯 EQH: {pools.get('eqh') or '-'} | EQL: {pools.get('eql') or '-'}")
 
     lines.extend([
         "",
-        f"⏳ Status: {result.get('note', 'Waiting for full confluence.')}",
+        f"⏳ <i>{result.get('note', 'Waiting for full confluence.')}</i>",
     ])
     return "\n".join(lines)
 
