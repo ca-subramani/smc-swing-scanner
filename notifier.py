@@ -20,7 +20,13 @@ def send_alert(message: str) -> None:
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
+    payload = {
+    "chat_id": TELEGRAM_CHAT_ID,
+    "text": message,
+    "parse_mode": "HTML",
+    "disable_web_page_preview": True,
+}
+
     resp = requests.post(url, json=payload, timeout=15)
     if resp.status_code == 200:
         print("Telegram alert வெற்றிகரமாக அனுப்பப்பட்டது!")
