@@ -37,7 +37,7 @@ def _bias_icon(bias: str | None) -> str:
 
 
 def format_status_update(result: dict, last_price: float) -> str:
-    """Clean, spacious, single-column Telegram HTML card with vector symbols and perfect '=' alignment."""
+    """Spacious, single-column Telegram HTML card with blank line spacing and vector symbols."""
     h4 = result.get("h4_bias") or {}
     h1 = result.get("h1_bias") or {}
     diag = result.get("diagnostics") or {}
@@ -52,8 +52,8 @@ def format_status_update(result: dict, last_price: float) -> str:
         f"<b>◈  XAU/USD  ·  {tf} SCAN</b>",
         "",
         "<pre>"
-        f"Price    =  {last_price:.2f}\n"
-        f"Session  =  {html.escape(session)}\n"
+        f"Price    =  {last_price:.2f}\n\n"
+        f"Session  =  {html.escape(session)}\n\n"
         f"Time     =  {ts} UTC"
         "</pre>",
     ]
@@ -64,14 +64,16 @@ def format_status_update(result: dict, last_price: float) -> str:
             DIVIDER,
             "",
             "<b>▸  KILLZONE SCHEDULE (IST)</b>",
+            "",
             "<pre>"
-            "London   =  12:30 – 3:30 PM\n"
+            "London   =  12:30 – 3:30 PM\n\n"
             "New York =  5:30 – 8:30 PM"
             "</pre>",
             "",
             DIVIDER,
             "",
             "<b>▸  STATUS</b>",
+            "",
             "❚❚  Scanner on standby until next Killzone.",
         ])
         return "\n".join(lines)
@@ -86,10 +88,11 @@ def format_status_update(result: dict, last_price: float) -> str:
         DIVIDER,
         "",
         "<b>▸  MARKET STRUCTURE</b>",
+        "",
         "<pre>"
-        f"4H Bias  =  {_bias_icon(h4_bias)} {h4_bias}\n"
+        f"4H Bias  =  {_bias_icon(h4_bias)} {h4_bias}\n\n"
         f"4H Range =  {_fmt_price(h4.get('last_low'))} – {_fmt_price(h4.get('last_high'))}\n\n"
-        f"1H Bias  =  {_bias_icon(h1_bias)} {h1_bias}\n"
+        f"1H Bias  =  {_bias_icon(h1_bias)} {h1_bias}\n\n"
         f"1H Range =  {_fmt_price(h1.get('last_low'))} – {_fmt_price(h1.get('last_high'))}\n\n"
         f"1H Zone  =  {zone} ({zone_tag})"
         "</pre>",
@@ -115,27 +118,29 @@ def format_status_update(result: dict, last_price: float) -> str:
             DIVIDER,
             "",
             "<b>▸  SMC / ICT CHECKLIST</b>",
+            "",
             "<pre>"
-            f"Break    =  {brk}\n"
-            f"MSS      =  {mss_s}\n"
-            f"CHoCH    =  {choch_s}\n"
-            f"BOS      =  {bos_s}\n"
-            f"CISD     =  {cisd_s}\n"
-            f"Sweep    =  {sweep_s}\n"
-            f"OB       =  {ob_s}\n"
-            f"FVG      =  {fvg_s}\n"
+            f"Break    =  {brk}\n\n"
+            f"MSS      =  {mss_s}\n\n"
+            f"CHoCH    =  {choch_s}\n\n"
+            f"BOS      =  {bos_s}\n\n"
+            f"CISD     =  {cisd_s}\n\n"
+            f"Sweep    =  {sweep_s}\n\n"
+            f"OB       =  {ob_s}\n\n"
+            f"FVG      =  {fvg_s}\n\n"
             f"iFVG     =  {ifvg_s}"
             "</pre>",
             "",
             DIVIDER,
             "",
             "<b>▸  LIQUIDITY POOLS</b>",
+            "",
             "<pre>"
-            f"Asian H  =  {_fmt_price(pools.get('asian_high'))}\n"
-            f"Asian L  =  {_fmt_price(pools.get('asian_low'))}\n"
-            f"PDH      =  {_fmt_price(pools.get('pdh'))}\n"
-            f"PDL      =  {_fmt_price(pools.get('pdl'))}\n"
-            f"EQH      =  {_fmt_levels(pools.get('eqh'))}\n"
+            f"Asian H  =  {_fmt_price(pools.get('asian_high'))}\n\n"
+            f"Asian L  =  {_fmt_price(pools.get('asian_low'))}\n\n"
+            f"PDH      =  {_fmt_price(pools.get('pdh'))}\n\n"
+            f"PDL      =  {_fmt_price(pools.get('pdl'))}\n\n"
+            f"EQH      =  {_fmt_levels(pools.get('eqh'))}\n\n"
             f"EQL      =  {_fmt_levels(pools.get('eql'))}"
             "</pre>",
         ])
@@ -146,6 +151,7 @@ def format_status_update(result: dict, last_price: float) -> str:
         DIVIDER,
         "",
         "<b>▸  STATUS</b>",
+        "",
         f"◎  {note}",
     ])
     return "\n".join(lines)
