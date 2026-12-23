@@ -27,7 +27,7 @@ def _bias_icon(bias: str | None) -> str:
 
 
 def format_status_update(result: dict, last_price: float) -> str:
-    """Spacious, non-italic, mobile-aligned Telegram HTML card."""
+    """Clean, line-by-line, non-italic Telegram HTML card with emoji status icons."""
     h4 = result.get("h4_bias") or {}
     h1 = result.get("h1_bias") or {}
     diag = result.get("diagnostics") or {}
@@ -43,11 +43,9 @@ def format_status_update(result: dict, last_price: float) -> str:
         "",
         DIVIDER,
         "",
-        "<pre>"
-        f"Price    : {last_price:.2f}\n\n"
-        f"Session  : {html.escape(session)}\n\n"
-        f"Time     : {ts} UTC"
-        "</pre>",
+        f"Price = <code>{last_price:.2f}</code>",
+        f"Session = <code>{html.escape(session)}</code>",
+        f"Time = <code>{ts} UTC</code>",
         "",
         DIVIDER,
     ]
@@ -57,10 +55,8 @@ def format_status_update(result: dict, last_price: float) -> str:
             "",
             "<b>KILLZONE SCHEDULE (IST)</b>",
             "",
-            "<pre>"
-            "London   : 12:30 - 3:30 PM\n\n"
-            "New York : 5:30 - 8:30 PM"
-            "</pre>",
+            "London = <code>12:30 - 3:30 PM</code>",
+            "New York = <code>5:30 - 8:30 PM</code>",
             "",
             DIVIDER,
             "",
@@ -73,28 +69,28 @@ def format_status_update(result: dict, last_price: float) -> str:
     h4_bias = h4.get("bias", "NEUTRAL")
     h1_bias = h1.get("bias", "NEUTRAL")
     zone = diag.get("h1_pd_zone", "N/A")
-    zone_tag = "Valid ✓" if diag.get("valid_pd_zone") else "Wait"
+    zone_tag = "Valid ✅" if diag.get("valid_pd_zone") else "Wait"
 
     lines.extend([
         "",
         "<b>MARKET STRUCTURE</b>",
         "",
-        f"{_bias_icon(h4_bias)}  <b>4H Bias</b>  ·  <code>{h4_bias}</code>",
-        f"      <code>{h4.get('last_low', '-')}  –  {h4.get('last_high', '-')}</code>",
+        f"{_bias_icon(h4_bias)}  4H Bias = <code>{h4_bias}</code>",
+        f"4H Range = <code>{h4.get('last_low', '-')} – {h4.get('last_high', '-')}</code>",
         "",
-        f"{_bias_icon(h1_bias)}  <b>1H Bias</b>  ·  <code>{h1_bias}</code>",
-        f"      <code>{h1.get('last_low', '-')}  –  {h1.get('last_high', '-')}</code>",
+        f"{_bias_icon(h1_bias)}  1H Bias = <code>{h1_bias}</code>",
+        f"1H Range = <code>{h1.get('last_low', '-')} – {h1.get('last_high', '-')}</code>",
         "",
-        f"📍  <b>1H Zone</b>  ·  <code>{zone}</code> ({zone_tag})",
+        f"1H Zone = <code>{zone}</code> ({zone_tag})",
     ])
 
     if diag:
         brk = diag.get("ltf_structure_break") or "None"
-        cisd = "✓" if diag.get("cisd_confirmed") else "✗"
-        sweep = "✓" if diag.get("sweep_found") else "✗"
-        ob = "✓" if diag.get("ob_found") else "✗"
-        fvg = "✓" if diag.get("fvg_found") else "✗"
-        ifvg = "✓" if diag.get("ifvg_found") else "✗"
+        cisd = "✅" if diag.get("cisd_confirmed") else "❌"
+        sweep = "✅" if diag.get("sweep_found") else "❌"
+        ob = "✅" if diag.get("ob_found") else "❌"
+        fvg = "✅" if diag.get("fvg_found") else "❌"
+        ifvg = "✅" if diag.get("ifvg_found") else "❌"
 
         lines.extend([
             "",
@@ -102,22 +98,23 @@ def format_status_update(result: dict, last_price: float) -> str:
             "",
             "<b>SMC / ICT CHECKLIST</b>",
             "",
-            "<pre>"
-            f"Break : {brk:<7} CISD : {cisd}\n\n"
-            f"Sweep : {sweep:<7} OB   : {ob}\n\n"
-            f"FVG   : {fvg:<7} iFVG : {ifvg}"
-            "</pre>",
+            f"Break = {brk}",
+            f"CISD = {cisd}",
+            f"Sweep = {sweep}",
+            f"OB = {ob}",
+            f"FVG = {fvg}",
+            f"iFVG = {ifvg}",
             "",
             DIVIDER,
             "",
             "<b>LIQUIDITY POOLS</b>",
             "",
-            "<pre>"
-            f"Asian : {pools.get('asian_high', '-')} / {pools.get('asian_low', '-')}\n\n"
-            f"PDH/L : {pools.get('pdh', '-')} / {pools.get('pdl', '-')}\n\n"
-            f"EQH   : {_fmt_levels(pools.get('eqh'))}\n\n"
-            f"EQL   : {_fmt_levels(pools.get('eql'))}"
-            "</pre>",
+            f"Asian H = <code>{pools.get('asian_high', '-')}</code>",
+            f"Asian L = <code>{pools.get('asian_low', '-')}</code>",
+            f"PDH = <code>{pools.get('pdh', '-')}</code>",
+            f"PDL = <code>{pools.get('pdl', '-')}</code>",
+            f"EQH = <code>{_fmt_levels(pools.get('eqh'))}</code>",
+            f"EQL = <code>{_fmt_levels(pools.get('eql'))}</code>",
         ])
 
     note = html.escape(result.get("note", "Waiting for full textbook confluence."))
