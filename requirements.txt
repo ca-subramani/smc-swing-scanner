@@ -1,5 +1,4 @@
-requests
 pandas
+requests
 python-dotenv
-urllib3<2
 matplotlib
