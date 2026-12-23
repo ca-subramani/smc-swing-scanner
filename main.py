@@ -8,7 +8,17 @@ from ai_explainer import explain_signal
 from notifier import send_alert, send_document
 from chart_renderer import render_market_chart
 
-DIVIDER = "──────────────────"
+DIVIDER = "────────────────────"
+
+
+def _fmt_price(val: float | int | None) -> str:
+    """Formats numeric price levels consistently to 2 decimals."""
+    if val is None:
+        return "-"
+    try:
+        return f"{float(val):.2f}"
+    except (TypeError, ValueError):
+        return str(val)
 
 
 def _fmt_levels(levels: list | None) -> str:
@@ -20,14 +30,14 @@ def _fmt_levels(levels: list | None) -> str:
 
 def _bias_icon(bias: str | None) -> str:
     if bias == "BULLISH":
-        return "🟢"
+        return "▲"
     if bias == "BEARISH":
-        return "🔴"
-    return "⚪"
+        return "▼"
+    return "●"
 
 
 def format_status_update(result: dict, last_price: float) -> str:
-    """Clean, simple boxed Telegram HTML layout (previous design + emoji icons)."""
+    """Clean, spacious, single-column Telegram HTML card with vector symbols and perfect '=' alignment."""
     h4 = result.get("h4_bias") or {}
     h1 = result.get("h1_bias") or {}
     diag = result.get("diagnostics") or {}
@@ -39,84 +49,94 @@ def format_status_update(result: dict, last_price: float) -> str:
     session = "New York" if raw_session == "NewYork" else raw_session
 
     lines = [
-        f"<b>🟡  XAU/USD  ·  {tf} SCAN</b>",
-        "",
-        DIVIDER,
+        f"<b>◈  XAU/USD  ·  {tf} SCAN</b>",
         "",
         "<pre>"
-        f"Price    : {last_price:.2f}\n\n"
-        f"Session  : {html.escape(session)}\n\n"
-        f"Time     : {ts} UTC"
+        f"Price    =  {last_price:.2f}\n"
+        f"Session  =  {html.escape(session)}\n"
+        f"Time     =  {ts} UTC"
         "</pre>",
-        "",
-        DIVIDER,
     ]
 
     if not h4 and not h1:
         lines.extend([
             "",
-            "<b>KILLZONE SCHEDULE (IST)</b>",
+            DIVIDER,
             "",
+            "<b>▸  KILLZONE SCHEDULE (IST)</b>",
             "<pre>"
-            "London   : 12:30 - 3:30 PM\n\n"
-            "New York : 5:30 - 8:30 PM"
+            "London   =  12:30 – 3:30 PM\n"
+            "New York =  5:30 – 8:30 PM"
             "</pre>",
             "",
             DIVIDER,
             "",
-            "<b>STATUS</b>",
-            "",
-            "⏸  Scanner on standby until next Killzone.",
+            "<b>▸  STATUS</b>",
+            "❚❚  Scanner on standby until next Killzone.",
         ])
         return "\n".join(lines)
 
     h4_bias = h4.get("bias", "NEUTRAL")
     h1_bias = h1.get("bias", "NEUTRAL")
     zone = diag.get("h1_pd_zone", "N/A")
-    zone_tag = "Valid ✅" if diag.get("valid_pd_zone") else "Wait"
+    zone_tag = "Valid ✓" if diag.get("valid_pd_zone") else "Wait"
 
     lines.extend([
         "",
-        "<b>MARKET STRUCTURE</b>",
+        DIVIDER,
         "",
-        f"{_bias_icon(h4_bias)}  <b>4H Bias</b>  ·  <code>{h4_bias}</code>",
-        f"      <code>{h4.get('last_low', '-')}  –  {h4.get('last_high', '-')}</code>",
-        "",
-        f"{_bias_icon(h1_bias)}  <b>1H Bias</b>  ·  <code>{h1_bias}</code>",
-        f"      <code>{h1.get('last_low', '-')}  –  {h1.get('last_high', '-')}</code>",
-        "",
-        f"📍  <b>1H Zone</b>  ·  <code>{zone}</code> ({zone_tag})",
+        "<b>▸  MARKET STRUCTURE</b>",
+        "<pre>"
+        f"4H Bias  =  {_bias_icon(h4_bias)} {h4_bias}\n"
+        f"4H Range =  {_fmt_price(h4.get('last_low'))} – {_fmt_price(h4.get('last_high'))}\n\n"
+        f"1H Bias  =  {_bias_icon(h1_bias)} {h1_bias}\n"
+        f"1H Range =  {_fmt_price(h1.get('last_low'))} – {_fmt_price(h1.get('last_high'))}\n\n"
+        f"1H Zone  =  {zone} ({zone_tag})"
+        "</pre>",
     ])
 
     if diag:
         brk = diag.get("ltf_structure_break") or "None"
-        cisd = "✅" if diag.get("cisd_confirmed") else "❌"
-        sweep = "✅" if diag.get("sweep_found") else "❌"
-        ob = "✅" if diag.get("ob_found") else "❌"
-        fvg = "✅" if diag.get("fvg_found") else "❌"
-        ifvg = "✅" if diag.get("ifvg_found") else "❌"
+        has_mss = brk in ("MSS", "iMSS")
+        has_choch = brk in ("CHoCH", "iCHoCH")
+        has_bos = brk == "BOS"
+
+        mss_s = "✓" if has_mss else "✕"
+        choch_s = "✓" if has_choch else "✕"
+        bos_s = "✓" if has_bos else "✕"
+        cisd_s = "✓" if diag.get("cisd_confirmed") else "✕"
+        sweep_s = "✓" if diag.get("sweep_found") else "✕"
+        ob_s = "✓" if diag.get("ob_found") else "✕"
+        fvg_s = "✓" if diag.get("fvg_found") else "✕"
+        ifvg_s = "✓" if diag.get("ifvg_found") else "✕"
 
         lines.extend([
             "",
             DIVIDER,
             "",
-            "<b>SMC / ICT CHECKLIST</b>",
-            "",
+            "<b>▸  SMC / ICT CHECKLIST</b>",
             "<pre>"
-            f"Break : {brk:<7} CISD : {cisd}\n\n"
-            f"Sweep : {sweep:<7} OB   : {ob}\n\n"
-            f"FVG   : {fvg:<7} iFVG : {ifvg}"
+            f"Break    =  {brk}\n"
+            f"MSS      =  {mss_s}\n"
+            f"CHoCH    =  {choch_s}\n"
+            f"BOS      =  {bos_s}\n"
+            f"CISD     =  {cisd_s}\n"
+            f"Sweep    =  {sweep_s}\n"
+            f"OB       =  {ob_s}\n"
+            f"FVG      =  {fvg_s}\n"
+            f"iFVG     =  {ifvg_s}"
             "</pre>",
             "",
             DIVIDER,
             "",
-            "<b>LIQUIDITY POOLS</b>",
-            "",
+            "<b>▸  LIQUIDITY POOLS</b>",
             "<pre>"
-            f"Asian : {pools.get('asian_high', '-')} / {pools.get('asian_low', '-')}\n\n"
-            f"PDH/L : {pools.get('pdh', '-')} / {pools.get('pdl', '-')}\n\n"
-            f"EQH   : {_fmt_levels(pools.get('eqh'))}\n\n"
-            f"EQL   : {_fmt_levels(pools.get('eql'))}"
+            f"Asian H  =  {_fmt_price(pools.get('asian_high'))}\n"
+            f"Asian L  =  {_fmt_price(pools.get('asian_low'))}\n"
+            f"PDH      =  {_fmt_price(pools.get('pdh'))}\n"
+            f"PDL      =  {_fmt_price(pools.get('pdl'))}\n"
+            f"EQH      =  {_fmt_levels(pools.get('eqh'))}\n"
+            f"EQL      =  {_fmt_levels(pools.get('eql'))}"
             "</pre>",
         ])
 
@@ -125,9 +145,8 @@ def format_status_update(result: dict, last_price: float) -> str:
         "",
         DIVIDER,
         "",
-        "<b>STATUS</b>",
-        "",
-        f"⏳  {note}",
+        "<b>▸  STATUS</b>",
+        f"◎  {note}",
     ])
     return "\n".join(lines)
 
@@ -182,7 +201,7 @@ def run_live_scan(ignore_killzone: bool = False) -> None:
     brief = explain_signal(result)
     send_document(
         chart_path,
-        caption=f"<b>🟡 {result['strategy_name']} · {result.get('order_type', result['direction'])}</b>",
+        caption=f"<b>◈  {result['strategy_name']}  ·  {result.get('order_type', result['direction'])}</b>",
     )
     send_alert(brief)
 
