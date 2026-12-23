@@ -13,25 +13,28 @@ load_dotenv()
 ENTRY_TF = "15min"
 H4_CANDLES = 250
 H1_CANDLES = 300
-LTF_CANDLES = 400  # >150 candles (~4-6 full trading days on 15min, still 1 API call)
+LTF_CANDLES = 400  # ~4-6 full trading days on 15min (1 API call)
 
 SWING_LEFT = 3
 SWING_RIGHT = 3
 ATR_PERIOD = 14
 ATR_SL_BUFFER = 0.25
-DISPLACEMENT_ATR_MULT = 1.2
-MIN_FVG_ATR_MULT = 0.25      # Filter out tiny Gold spread micro-gaps
+DISPLACEMENT_ATR_MULT = 1.15
+DISPLACEMENT_BODY_RATIO = 0.60  # Solid body >= 60% of candle range (rejects rejection wicks)
+MIN_FVG_ATR_MULT = 0.25         # Filter out Gold spread micro-gaps
+MIN_SWEEP_ATR_MULT = 0.05       # Minimum wick depth past liquidity pool (prevents 1-cent feed noise)
 EQ_LEVEL_ATR_TOL = 0.25
-MIN_SL_ATR_MULT = 0.50       # Avoid ultra-tight spread-kill SLs
-MAX_SL_ATR_MULT = 3.50       # Skip extreme news-spike SLs
-MIN_SL_POINTS = 1.50         # Absolute minimum SL in Gold dollars ($1.50)
+OB_MAX_SPIKE_ATR_MULT = 2.50    # Reject extreme news-spike candles as OBs (LuxAlgo volatility guard)
+MIN_SL_ATR_MULT = 0.50          # Prevent spread-kill ultra-tight SLs
+MAX_SL_ATR_MULT = 3.50          # Skip runaway news-spike SLs
+MIN_SL_POINTS = 1.50            # Absolute minimum SL in Gold dollars ($1.50)
 MIN_RR_TP1 = 2.0
 
-# === Risk Management (<1% Daily Cap) ===
-ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE") or "1000")
+# === Risk Management (<1% Daily Cap on $20,000 Account) ===
+ACCOUNT_BALANCE = float(os.getenv("ACCOUNT_BALANCE") or "20000")
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT") or "0.45")  # Max 2 trades = 0.90%/day
 MIN_LOT_SIZE = 0.01
-REJECT_IF_BELOW_MIN_LOT = True  # Real-cash guard: never fire a 0.00-lot trade
+REJECT_IF_BELOW_MIN_LOT = True
 
 # === Strategy Toggles (True = Enabled, False = Disabled) ===
 ENABLE_STRAT_SWEEP_MSS_FVG = True
@@ -64,7 +67,7 @@ def get_active_killzone(ts: pd.Timestamp) -> str | None:
 
 
 def prepare_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Sanitizes API candles: chronological sort, dedupe, numeric cast, Wilder's ATR."""
+    """Sanitizes API candles: chronological sort, dedupe, numeric cast, Wilder's RMA ATR."""
     df = df.copy()
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
     for col in ("open", "high", "low", "close"):
@@ -82,9 +85,11 @@ def prepare_df(df: pd.DataFrame) -> pd.DataFrame:
         ],
         axis=1,
     ).max(axis=1)
-    # Wilder's RMA ATR (matches TradingView ta.atr with zero bfill lookahead)
+    # Wilder's RMA ATR (matches TradingView ta.atr(14) with zero lookahead)
     df["atr"] = tr.ewm(alpha=1.0 / ATR_PERIOD, adjust=False).mean()
     df["body"] = (df["close"] - df["open"]).abs()
+    df["range"] = (df["high"] - df["low"]).replace(0.0, 1e-9)
+    df["body_ratio"] = df["body"] / df["range"]
     return df
 
 
@@ -108,64 +113,102 @@ def find_confirmed_swings(df: pd.DataFrame, left: int = 3, right: int = 3):
 
 
 def has_local_fvg(df: pd.DataFrame, idx: int, direction: str) -> bool:
-    """Strictly causal FVG check: only inspects 3-candle FVGs completed ON or BEFORE bar idx."""
+    """Strictly causal FVG check: inspects 3-candle FVGs completed ON or BEFORE bar idx with directional C2."""
     atr = float(df["atr"].iloc[idx]) or 1.0
     min_gap = atr * MIN_FVG_ATR_MULT
     for c3_idx in (idx, idx - 1):
         if c3_idx < 2:
             continue
         c1 = df.iloc[c3_idx - 2]
+        c2 = df.iloc[c3_idx - 1]
         c3 = df.iloc[c3_idx]
-        if direction == "BULLISH" and (float(c3["low"]) - float(c1["high"])) >= min_gap:
-            return True
-        if direction == "BEARISH" and (float(c1["low"]) - float(c3["high"])) >= min_gap:
-            return True
+        if direction == "BULLISH":
+            if c2["close"] > c2["open"] and (float(c3["low"]) - float(c1["high"])) >= min_gap:
+                return True
+        elif direction == "BEARISH":
+            if c2["close"] < c2["open"] and (float(c1["low"]) - float(c3["high"])) >= min_gap:
+                return True
     return False
 
 
+def is_displacement_candle(df: pd.DataFrame, idx: int, direction: str) -> bool:
+    """Textbook ICT displacement: strong solid body dominance (>=60% of range & >=1.15 ATR) OR clean FVG."""
+    c = df.iloc[idx]
+    body = float(c["body"])
+    body_ratio = float(c["body_ratio"])
+    atr = float(c["atr"]) or 1.0
+    correct_dir = (c["close"] > c["open"]) if direction == "BULLISH" else (c["close"] < c["open"])
+    strong_body = correct_dir and (body >= atr * DISPLACEMENT_ATR_MULT) and (body_ratio >= DISPLACEMENT_BODY_RATIO)
+    return strong_body or has_local_fvg(df, idx, direction)
+
+
 def detect_market_structure(df: pd.DataFrame, left: int = 3, right: int = 3) -> dict:
-    """Stateful, non-repainting BOS / CHoCH / MSS engine with Strong/Weak swing protection."""
+    """
+    Textbook Non-Repainting BOS / CHoCH / MSS Engine.
+    Separates External Swing Structure (Strong/Weak Highs & Lows) from Internal Pullback Shifts (iMSS/iCHoCH).
+    """
     highs, lows = find_confirmed_swings(df, left, right)
     if len(highs) < 2 or len(lows) < 2:
-        return {"bias": "NEUTRAL", "events": [], "highs": highs, "lows": lows}
+        return {"bias": "NEUTRAL", "events": [], "internal_events": [], "highs": highs, "lows": lows}
 
     trend = "NEUTRAL"
-    active_high = None
-    active_low = None
-    protected_low = None   # Strong Low in BULLISH trend
-    protected_high = None  # Strong High in BEARISH trend
-    broken_high_idxs: set[int] = set()
-    broken_low_idxs: set[int] = set()
+    active_high = None       # Latest confirmed pivot high (internal)
+    active_low = None        # Latest confirmed pivot low (internal)
+    protected_low = None     # Strong Low (BULLISH) — broken only by true CHoCH/MSS
+    protected_high = None    # Strong High (BEARISH) — broken only by true CHoCH/MSS
+    weak_high = None         # Highest confirmed high of current bullish leg (true BOS target)
+    weak_low = None          # Lowest confirmed low of current bearish leg (true BOS target)
+
+    broken_ext_highs: set[int] = set()
+    broken_ext_lows: set[int] = set()
+    broken_int_highs: set[int] = set()
+    broken_int_lows: set[int] = set()
+
     events = []
+    internal_events = []
 
     h_ptr, l_ptr = 0, 0
     for i in range(len(df)):
         while h_ptr < len(highs) and highs[h_ptr]["confirm_idx"] <= i:
-            active_high = highs[h_ptr]
+            cand_h = highs[h_ptr]
+            active_high = cand_h
+            if trend == "BULLISH":
+                if weak_high is None or cand_h["price"] > weak_high["price"]:
+                    weak_high = cand_h
             h_ptr += 1
+
         while l_ptr < len(lows) and lows[l_ptr]["confirm_idx"] <= i:
-            active_low = lows[l_ptr]
+            cand_l = lows[l_ptr]
+            active_low = cand_l
+            if trend == "BEARISH":
+                if weak_low is None or cand_l["price"] < weak_low["price"]:
+                    weak_low = cand_l
             l_ptr += 1
 
         if not active_high or not active_low:
             continue
 
         close = float(df["close"].iloc[i])
-        body = float(df["body"].iloc[i])
-        atr = float(df["atr"].iloc[i]) or 1.0
 
-        # Against-trend flip requires breaking the protected Strong Swing; with-trend BOS breaks active swing
-        bull_target = protected_high if (trend == "BEARISH" and protected_high is not None) else active_high
-        bear_target = protected_low if (trend == "BULLISH" and protected_low is not None) else active_low
+        if trend == "BEARISH":
+            ext_bull_target = protected_high if protected_high is not None else active_high
+            ext_bear_target = weak_low if weak_low is not None else active_low
+        elif trend == "BULLISH":
+            ext_bull_target = weak_high if weak_high is not None else active_high
+            ext_bear_target = protected_low if protected_low is not None else active_low
+        else:
+            ext_bull_target = active_high
+            ext_bear_target = active_low
 
-        # Bullish break (strict candle body close above target high)
-        if close > bull_target["price"] and bull_target["idx"] not in broken_high_idxs:
-            broken_high_idxs.add(bull_target["idx"])
-            displaced = (body >= atr * DISPLACEMENT_ATR_MULT) or has_local_fvg(df, i, "BULLISH")
+        # 1. External Bullish Break (True BOS or CHoCH/MSS)
+        if close > ext_bull_target["price"] and ext_bull_target["idx"] not in broken_ext_highs:
+            broken_ext_highs.add(ext_bull_target["idx"])
+            broken_int_highs.add(ext_bull_target["idx"])
+            displaced = is_displacement_candle(df, i, "BULLISH")
             ev_type = ("MSS" if displaced else "CHoCH") if trend == "BEARISH" else "BOS"
             trend = "BULLISH"
 
-            leg_slice = df.iloc[bull_target["idx"] : i + 1]
+            leg_slice = df.iloc[ext_bull_target["idx"] : i + 1]
             low_idx = int(leg_slice["low"].idxmin())
             protected_low = {
                 "idx": low_idx,
@@ -174,25 +217,32 @@ def detect_market_structure(df: pd.DataFrame, left: int = 3, right: int = 3) -> 
                 "time": str(df["datetime"].iloc[low_idx]),
             }
             protected_high = None
+            weak_high = None
+            weak_low = None
 
-            events.append({
+            ev = {
                 "type": ev_type,
+                "scope": "EXTERNAL",
                 "direction": "BUY",
                 "bar_idx": i,
+                "origin_idx": ext_bull_target["idx"],
                 "time": str(df["datetime"].iloc[i]),
-                "broken_level": round(bull_target["price"], 2),
+                "broken_level": round(ext_bull_target["price"], 2),
                 "close_price": round(close, 2),
                 "displacement": displaced,
-            })
+            }
+            events.append(ev)
+            internal_events.append(ev)
 
-        # Bearish break (strict candle body close below target low)
-        elif close < bear_target["price"] and bear_target["idx"] not in broken_low_idxs:
-            broken_low_idxs.add(bear_target["idx"])
-            displaced = (body >= atr * DISPLACEMENT_ATR_MULT) or has_local_fvg(df, i, "BEARISH")
+        # 2. External Bearish Break (True BOS or CHoCH/MSS)
+        elif close < ext_bear_target["price"] and ext_bear_target["idx"] not in broken_ext_lows:
+            broken_ext_lows.add(ext_bear_target["idx"])
+            broken_int_lows.add(ext_bear_target["idx"])
+            displaced = is_displacement_candle(df, i, "BEARISH")
             ev_type = ("MSS" if displaced else "CHoCH") if trend == "BULLISH" else "BOS"
             trend = "BEARISH"
 
-            leg_slice = df.iloc[bear_target["idx"] : i + 1]
+            leg_slice = df.iloc[ext_bear_target["idx"] : i + 1]
             high_idx = int(leg_slice["high"].idxmax())
             protected_high = {
                 "idx": high_idx,
@@ -201,18 +251,54 @@ def detect_market_structure(df: pd.DataFrame, left: int = 3, right: int = 3) -> 
                 "time": str(df["datetime"].iloc[high_idx]),
             }
             protected_low = None
+            weak_low = None
+            weak_high = None
 
-            events.append({
+            ev = {
                 "type": ev_type,
+                "scope": "EXTERNAL",
                 "direction": "SELL",
                 "bar_idx": i,
+                "origin_idx": ext_bear_target["idx"],
                 "time": str(df["datetime"].iloc[i]),
-                "broken_level": round(bear_target["price"], 2),
+                "broken_level": round(ext_bear_target["price"], 2),
                 "close_price": round(close, 2),
                 "displacement": displaced,
-            })
+            }
+            events.append(ev)
+            internal_events.append(ev)
 
-    # Active Dealing Range: Protected Strong Swing to current impulse leg extreme
+        # 3. Internal Structure Shifts (ending an LTF pullback without rewriting external trend)
+        else:
+            if close > active_high["price"] and active_high["idx"] not in broken_int_highs:
+                broken_int_highs.add(active_high["idx"])
+                displaced = is_displacement_candle(df, i, "BULLISH")
+                internal_events.append({
+                    "type": "iMSS" if displaced else "iCHoCH",
+                    "scope": "INTERNAL",
+                    "direction": "BUY",
+                    "bar_idx": i,
+                    "origin_idx": active_high["idx"],
+                    "time": str(df["datetime"].iloc[i]),
+                    "broken_level": round(active_high["price"], 2),
+                    "close_price": round(close, 2),
+                    "displacement": displaced,
+                })
+            elif close < active_low["price"] and active_low["idx"] not in broken_int_lows:
+                broken_int_lows.add(active_low["idx"])
+                displaced = is_displacement_candle(df, i, "BEARISH")
+                internal_events.append({
+                    "type": "iMSS" if displaced else "iCHoCH",
+                    "scope": "INTERNAL",
+                    "direction": "SELL",
+                    "bar_idx": i,
+                    "origin_idx": active_low["idx"],
+                    "time": str(df["datetime"].iloc[i]),
+                    "broken_level": round(active_low["price"], 2),
+                    "close_price": round(close, 2),
+                    "displacement": displaced,
+                })
+
     if trend == "BULLISH" and protected_low is not None:
         range_low = protected_low["price"]
         range_high = float(df["high"].iloc[protected_low["idx"] :].max())
@@ -239,6 +325,7 @@ def detect_market_structure(df: pd.DataFrame, left: int = 3, right: int = 3) -> 
         "bias": trend,
         "last_high": round(range_high, 2),
         "last_low": round(range_low, 2),
+        "protected_swing": protected_low if trend == "BULLISH" else protected_high,
         "dealing_range": {
             "high": round(range_high, 2),
             "low": round(range_low, 2),
@@ -247,6 +334,7 @@ def detect_market_structure(df: pd.DataFrame, left: int = 3, right: int = 3) -> 
         },
         "latest_event": last_ev,
         "events": events[-6:],
+        "internal_events": internal_events[-8:],
         "highs": highs,
         "lows": lows,
         "reason": reason,
@@ -254,11 +342,10 @@ def detect_market_structure(df: pd.DataFrame, left: int = 3, right: int = 3) -> 
 
 
 def detect_liquidity_pools(df: pd.DataFrame, highs: list, lows: list) -> dict:
-    """Maps Asian Range (19:00-02:00 NY), True-Day PDH/PDL (17:00 NY rollover), and intact EQH/EQL."""
+    """Maps DST-proof Asian Range (19:00-02:00 NY), True-Day PDH/PDL (17:00 NY rollover), and intact EQH/EQL."""
     atr = float(df["atr"].iloc[-1]) or 1.5
     tol = atr * EQ_LEVEL_ATR_TOL
 
-    # 1. Intact Equal Highs / Equal Lows (no intervening peak/trough breaking between pivots)
     eqh, eql = [], []
     recent_h = highs[-15:]
     for i in range(len(recent_h)):
@@ -282,7 +369,6 @@ def detect_liquidity_pools(df: pd.DataFrame, highs: list, lows: list) -> dict:
                     if between_min >= min(pa, pb) - tol:
                         eql.append(round((pa + pb) / 2.0, 2))
 
-    # 2. DST-proof Asian Range (19:00 prior NY day to 02:00 current NY day = 00-07 UTC winter / 23-06 UTC summer)
     dt_series = df["datetime"].dt.tz_convert(NY_TZ) if NY_TZ is not None else df["datetime"]
     latest_dt = dt_series.iloc[-1]
 
@@ -303,7 +389,6 @@ def detect_liquidity_pools(df: pd.DataFrame, highs: list, lows: list) -> dict:
     asian_high = round(float(asian_df["high"].max()), 2) if (asian_complete and not asian_df.empty) else None
     asian_low = round(float(asian_df["low"].min()), 2) if (asian_complete and not asian_df.empty) else None
 
-    # 3. True Forex Trading Day PDH/PDL (17:00 NY rollover merges Sunday evening open into Monday)
     if NY_TZ is not None:
         trading_days = (dt_series + pd.Timedelta(hours=7)).dt.date
     else:
@@ -328,7 +413,13 @@ def detect_liquidity_pools(df: pd.DataFrame, highs: list, lows: list) -> dict:
 
 
 def detect_liquidity_sweep(df: pd.DataFrame, direction: str, pools: dict, highs: list, lows: list, lookback_bars: int = 18):
-    """Detects a clean liquidity sweep with reclamation and verifies it hasn't been invalidated since."""
+    """
+    Textbook ICT Liquidity Sweep vs. Liquidity Run (Breakdown):
+      1. Approaches from the intact side (bar i opens on intact side of the pool)
+      2. Pierces by >= MIN_SWEEP_ATR_MULT * ATR (filters 1-cent feed noise)
+      3. Reclaims on bar i (1-Bar Wick Sweep) OR bar i+1 (2-Bar Turtle Soup)
+      4. Never invalidated afterward by a body close back past the level or sweep extreme
+    """
     start_idx = max(0, len(df) - lookback_bars)
     latest_close = float(df["close"].iloc[-1])
 
@@ -350,27 +441,43 @@ def detect_liquidity_sweep(df: pd.DataFrame, direction: str, pools: dict, highs:
             candidates.append(("Swing Low (SSL)", sw["price"], sw["confirm_idx"]))
 
         for i in range(len(df) - 1, start_idx - 1, -1):
+            c_open = float(df["open"].iloc[i])
             c_low = float(df["low"].iloc[i])
             c_close = float(df["close"].iloc[i])
             c_ts = df["datetime"].iloc[i]
+            c_atr = float(df["atr"].iloc[i]) or 1.5
+            min_pierce = c_atr * MIN_SWEEP_ATR_MULT
             after_closes = df["close"].iloc[i + 1 :]
+
             for label, lvl, min_idx in candidates:
                 if min_idx >= 0 and i <= min_idx:
                     continue
                 if "Asian" in label and not _is_after_asian(c_ts):
                     continue
-                reclaimed = (c_close > lvl) or (not after_closes.empty and float(after_closes.iloc[0]) > lvl)
-                if c_low < lvl and reclaimed and latest_close > lvl:
-                    swept_ext = float(df["low"].iloc[i:].min())
-                    if not after_closes.empty and bool((after_closes < swept_ext).any()):
-                        continue
-                    return {
-                        "pool": label,
-                        "level": round(lvl, 2),
-                        "swept_extreme": round(swept_ext, 2),
-                        "sweep_idx": i,
-                        "time": str(c_ts),
-                    }
+                if c_open < lvl or (lvl - c_low) < min_pierce or latest_close <= lvl:
+                    continue
+
+                one_bar_sweep = c_close > lvl
+                two_bar_sweep = (c_close <= lvl) and (not after_closes.empty) and (float(after_closes.iloc[0]) > lvl)
+                if not (one_bar_sweep or two_bar_sweep):
+                    continue
+
+                post_reclaim = df.iloc[i + 1 :] if one_bar_sweep else df.iloc[i + 2 :]
+                if not post_reclaim.empty and (bool((post_reclaim["close"] < lvl).any()) or bool((post_reclaim["close"] < c_low).any())):
+                    continue
+
+                ext_slice = df["low"].iloc[i:]
+                extreme_idx = int(ext_slice.idxmin())
+                swept_ext = float(ext_slice.loc[extreme_idx])
+                return {
+                    "pool": label,
+                    "level": round(lvl, 2),
+                    "swept_extreme": round(swept_ext, 2),
+                    "sweep_idx": i,
+                    "extreme_idx": extreme_idx,
+                    "sweep_type": "1-Bar Wick" if one_bar_sweep else "2-Bar Turtle Soup",
+                    "time": str(c_ts),
+                }
     else:
         candidates = []
         if pools["asian_high"] is not None:
@@ -383,35 +490,57 @@ def detect_liquidity_sweep(df: pd.DataFrame, direction: str, pools: dict, highs:
             candidates.append(("Swing High (BSL)", sw["price"], sw["confirm_idx"]))
 
         for i in range(len(df) - 1, start_idx - 1, -1):
+            c_open = float(df["open"].iloc[i])
             c_high = float(df["high"].iloc[i])
             c_close = float(df["close"].iloc[i])
             c_ts = df["datetime"].iloc[i]
+            c_atr = float(df["atr"].iloc[i]) or 1.5
+            min_pierce = c_atr * MIN_SWEEP_ATR_MULT
             after_closes = df["close"].iloc[i + 1 :]
+
             for label, lvl, min_idx in candidates:
                 if min_idx >= 0 and i <= min_idx:
                     continue
                 if "Asian" in label and not _is_after_asian(c_ts):
                     continue
-                reclaimed = (c_close < lvl) or (not after_closes.empty and float(after_closes.iloc[0]) < lvl)
-                if c_high > lvl and reclaimed and latest_close < lvl:
-                    swept_ext = float(df["high"].iloc[i:].max())
-                    if not after_closes.empty and bool((after_closes > swept_ext).any()):
-                        continue
-                    return {
-                        "pool": label,
-                        "level": round(lvl, 2),
-                        "swept_extreme": round(swept_ext, 2),
-                        "sweep_idx": i,
-                        "time": str(c_ts),
-                    }
+                if c_open > lvl or (c_high - lvl) < min_pierce or latest_close >= lvl:
+                    continue
+
+                one_bar_sweep = c_close < lvl
+                two_bar_sweep = (c_close >= lvl) and (not after_closes.empty) and (float(after_closes.iloc[0]) < lvl)
+                if not (one_bar_sweep or two_bar_sweep):
+                    continue
+
+                post_reclaim = df.iloc[i + 1 :] if one_bar_sweep else df.iloc[i + 2 :]
+                if not post_reclaim.empty and (bool((post_reclaim["close"] > lvl).any()) or bool((post_reclaim["close"] > c_high).any())):
+                    continue
+
+                ext_slice = df["high"].iloc[i:]
+                extreme_idx = int(ext_slice.idxmax())
+                swept_ext = float(ext_slice.loc[extreme_idx])
+                return {
+                    "pool": label,
+                    "level": round(lvl, 2),
+                    "swept_extreme": round(swept_ext, 2),
+                    "sweep_idx": i,
+                    "extreme_idx": extreme_idx,
+                    "sweep_type": "1-Bar Wick" if one_bar_sweep else "2-Bar Turtle Soup",
+                    "time": str(c_ts),
+                }
     return None
 
 
-def detect_cisd(df: pd.DataFrame, direction: str, sweep_idx: int) -> dict | None:
-    """Change in State of Delivery: body close through the open of the consecutive opposing leg."""
-    idx = sweep_idx
+def detect_cisd(df: pd.DataFrame, direction: str, extreme_idx: int) -> dict | None:
+    """
+    Updated Textbook ICT CISD:
+      1. Anchors to consecutive opposing-close delivery run printing extreme_idx (doji breaks run)
+      2. Requires strict candle BODY CLOSE beyond the opening price of the first candle in that run
+      3. Freezes swept extreme at confirmation — fails immediately if a later candle trades past it
+    """
+    idx = extreme_idx
     if direction == "BUY":
-        while idx > 0 and df["close"].iloc[idx] >= df["open"].iloc[idx] and idx >= sweep_idx - 2:
+        frozen_low = float(df["low"].iloc[extreme_idx])
+        while idx > 0 and df["close"].iloc[idx] >= df["open"].iloc[idx] and idx >= extreme_idx - 2:
             idx -= 1
         if df["close"].iloc[idx] >= df["open"].iloc[idx]:
             return None
@@ -419,11 +548,25 @@ def detect_cisd(df: pd.DataFrame, direction: str, sweep_idx: int) -> dict | None
         while first_idx > 0 and df["close"].iloc[first_idx - 1] < df["open"].iloc[first_idx - 1]:
             first_idx -= 1
         cisd_level = float(df["open"].iloc[first_idx])
-        for j in range(sweep_idx, len(df)):
+        run_len = idx - first_idx + 1
+
+        for j in range(extreme_idx, len(df)):
             if float(df["close"].iloc[j]) > cisd_level:
-                return {"confirmed": True, "bar_idx": j, "level": round(cisd_level, 2), "time": str(df["datetime"].iloc[j])}
+                post = df.iloc[j + 1 :]
+                if not post.empty and bool((post["low"] < frozen_low).any()):
+                    return None
+                return {
+                    "confirmed": True,
+                    "bar_idx": j,
+                    "origin_idx": first_idx,
+                    "level": round(cisd_level, 2),
+                    "run_candles": run_len,
+                    "displaced": is_displacement_candle(df, j, "BULLISH"),
+                    "time": str(df["datetime"].iloc[j]),
+                }
     else:
-        while idx > 0 and df["close"].iloc[idx] <= df["open"].iloc[idx] and idx >= sweep_idx - 2:
+        frozen_high = float(df["high"].iloc[extreme_idx])
+        while idx > 0 and df["close"].iloc[idx] <= df["open"].iloc[idx] and idx >= extreme_idx - 2:
             idx -= 1
         if df["close"].iloc[idx] <= df["open"].iloc[idx]:
             return None
@@ -431,26 +574,38 @@ def detect_cisd(df: pd.DataFrame, direction: str, sweep_idx: int) -> dict | None
         while first_idx > 0 and df["close"].iloc[first_idx - 1] > df["open"].iloc[first_idx - 1]:
             first_idx -= 1
         cisd_level = float(df["open"].iloc[first_idx])
-        for j in range(sweep_idx, len(df)):
+        run_len = idx - first_idx + 1
+
+        for j in range(extreme_idx, len(df)):
             if float(df["close"].iloc[j]) < cisd_level:
-                return {"confirmed": True, "bar_idx": j, "level": round(cisd_level, 2), "time": str(df["datetime"].iloc[j])}
+                post = df.iloc[j + 1 :]
+                if not post.empty and bool((post["high"] > frozen_high).any()):
+                    return None
+                return {
+                    "confirmed": True,
+                    "bar_idx": j,
+                    "origin_idx": first_idx,
+                    "level": round(cisd_level, 2),
+                    "run_candles": run_len,
+                    "displaced": is_displacement_candle(df, j, "BEARISH"),
+                    "time": str(df["datetime"].iloc[j]),
+                }
     return None
 
 
 def find_unmitigated_fvg_and_ifvg(df: pd.DataFrame, direction: str, min_bar_idx: int = 2, max_bars_back: int = 30):
-    """Finds the most recent fresh, unmitigated FVG and valid inverted FVG (iFVG) formed at >= min_bar_idx."""
+    """Finds the most recent fresh, unmitigated directional FVG and valid iFVG (with directional C2 check)."""
     start = max(2, min_bar_idx, len(df) - max_bars_back)
     fvg, ifvg = None, None
 
     for i in range(len(df) - 1, start - 1, -1):
-        c1, c3 = df.iloc[i - 2], df.iloc[i]
+        c1, c2, c3 = df.iloc[i - 2], df.iloc[i - 1], df.iloc[i]
         after = df.iloc[i + 1 :]
         atr = float(df["atr"].iloc[i]) or 1.0
         min_gap = atr * MIN_FVG_ATR_MULT
 
-        # 1. Fresh unmitigated FVG (not invalidated AND 50% CE not already filled)
         if fvg is None:
-            if direction == "BUY" and (float(c3["low"]) - float(c1["high"])) >= min_gap:
+            if direction == "BUY" and c2["close"] > c2["open"] and (float(c3["low"]) - float(c1["high"])) >= min_gap:
                 low_b, high_b = float(c1["high"]), float(c3["low"])
                 ce = (low_b + high_b) / 2.0
                 invalidated = (not after.empty) and bool((after["close"] < low_b).any())
@@ -464,7 +619,7 @@ def find_unmitigated_fvg_and_ifvg(df: pd.DataFrame, direction: str, min_bar_idx:
                         "ce": round(ce, 2),
                         "time": str(c3["datetime"]),
                     }
-            elif direction == "SELL" and (float(c1["low"]) - float(c3["high"])) >= min_gap:
+            elif direction == "SELL" and c2["close"] < c2["open"] and (float(c1["low"]) - float(c3["high"])) >= min_gap:
                 low_b, high_b = float(c3["high"]), float(c1["low"])
                 ce = (low_b + high_b) / 2.0
                 invalidated = (not after.empty) and bool((after["close"] > high_b).any())
@@ -479,15 +634,14 @@ def find_unmitigated_fvg_and_ifvg(df: pd.DataFrame, direction: str, min_bar_idx:
                         "time": str(c3["datetime"]),
                     }
 
-        # 2. Valid Inverse FVG (broken by body close, not re-invalidated or already mitigated post-inversion)
         if ifvg is None and not after.empty:
-            if direction == "BUY" and (float(c1["low"]) - float(c3["high"])) >= min_gap:
+            if direction == "BUY" and c2["close"] < c2["open"] and (float(c1["low"]) - float(c3["high"])) >= min_gap:
                 low_b, high_b = float(c3["high"]), float(c1["low"])
                 ce = (low_b + high_b) / 2.0
                 inv_bars = after.index[after["close"] > high_b]
                 if len(inv_bars) > 0:
                     inv_idx = int(inv_bars[0])
-                    if inv_idx >= min_bar_idx:
+                    if inv_idx >= min_bar_idx and (inv_idx - i) <= 20:
                         post_inv = df.iloc[inv_idx + 1 :]
                         re_invalidated = (not post_inv.empty) and bool((post_inv["close"] < low_b).any())
                         mitigated = (not post_inv.empty) and bool((post_inv["low"] <= ce).any())
@@ -500,13 +654,13 @@ def find_unmitigated_fvg_and_ifvg(df: pd.DataFrame, direction: str, min_bar_idx:
                                 "ce": round(ce, 2),
                                 "time": str(df["datetime"].iloc[inv_idx]),
                             }
-            elif direction == "SELL" and (float(c3["low"]) - float(c1["high"])) >= min_gap:
+            elif direction == "SELL" and c2["close"] > c2["open"] and (float(c3["low"]) - float(c1["high"])) >= min_gap:
                 low_b, high_b = float(c1["high"]), float(c3["low"])
                 ce = (low_b + high_b) / 2.0
                 inv_bars = after.index[after["close"] < low_b]
                 if len(inv_bars) > 0:
                     inv_idx = int(inv_bars[0])
-                    if inv_idx >= min_bar_idx:
+                    if inv_idx >= min_bar_idx and (inv_idx - i) <= 20:
                         post_inv = df.iloc[inv_idx + 1 :]
                         re_invalidated = (not post_inv.empty) and bool((post_inv["close"] > high_b).any())
                         mitigated = (not post_inv.empty) and bool((post_inv["high"] >= ce).any())
@@ -526,39 +680,80 @@ def find_unmitigated_fvg_and_ifvg(df: pd.DataFrame, direction: str, min_bar_idx:
 
 
 def find_order_block(df: pd.DataFrame, direction: str, break_idx: int, lookback: int = 15):
-    """Finds the last fresh, unmitigated opposing candle right before the BOS/MSS displacement leg."""
+    """
+    Updated Textbook ICT Order Block:
+      1. Captures consecutive opposing-close candle series right before the impulse leg (up to 3 candles)
+      2. Filters out extreme news-spike candles (>= 2.5 * ATR)
+      3. Uses true ICT Body Mean Threshold = 50% of OB body (immune to Gold wick distortion)
+      4. Checks mitigation & invalidation across all bars after the OB series and confirms FVG/imbalance
+    """
     start = max(0, break_idx - lookback)
-    after = df.iloc[break_idx + 1 :]
     for i in range(break_idx - 1, start - 1, -1):
         c = df.iloc[i]
-        if direction == "BUY" and c["close"] < c["open"]:
-            ob_low, ob_high = float(c["low"]), float(c["high"])
-            mt = (ob_low + ob_high) / 2.0
-            invalidated = (not after.empty) and bool((after["close"] < ob_low).any())
-            mitigated = (not after.empty) and bool((after["low"] <= mt).any())
+        is_opp = (c["close"] < c["open"]) if direction == "BUY" else (c["close"] > c["open"])
+        if not is_opp:
+            continue
+
+        first_i = i
+        while first_i > start and (i - first_i) < 2:
+            prev_c = df.iloc[first_i - 1]
+            prev_opp = (prev_c["close"] < prev_c["open"]) if direction == "BUY" else (prev_c["close"] > prev_c["open"])
+            if prev_opp:
+                first_i -= 1
+            else:
+                break
+
+        ob_slice = df.iloc[first_i : i + 1]
+        atr = float(df["atr"].iloc[i]) or 1.5
+        ob_low = float(ob_slice["low"].min())
+        ob_high = float(ob_slice["high"].max())
+
+        if (ob_high - ob_low) >= (atr * OB_MAX_SPIKE_ATR_MULT):
+            continue
+
+        if direction == "BUY":
+            ob_open = float(df["open"].iloc[first_i])
+            body_bottom = float(ob_slice["close"].min())
+            body_top = max(ob_open, float(ob_slice["open"].max()))
+            mt = (body_top + body_bottom) / 2.0
+            after_ob = df.iloc[i + 2 :]
+            invalidated = (not after_ob.empty) and bool((after_ob["close"] < ob_low).any())
+            mitigated = (not after_ob.empty) and bool((after_ob["low"] <= mt).any())
+            has_imbalance = any(has_local_fvg(df, k, "BULLISH") for k in range(i + 1, min(len(df), break_idx + 2)))
             if not invalidated and not mitigated:
                 return {
                     "type": "Bullish OB",
-                    "bar_idx": i,
+                    "bar_idx": first_i,
+                    "candles_in_series": i - first_i + 1,
+                    "open": round(ob_open, 2),
                     "low": round(ob_low, 2),
                     "high": round(ob_high, 2),
                     "mean_threshold": round(mt, 2),
-                    "time": str(c["datetime"]),
+                    "has_imbalance": has_imbalance,
+                    "time": str(df["datetime"].iloc[first_i]),
                 }
-        elif direction == "SELL" and c["close"] > c["open"]:
-            ob_low, ob_high = float(c["low"]), float(c["high"])
-            mt = (ob_low + ob_high) / 2.0
-            invalidated = (not after.empty) and bool((after["close"] > ob_high).any())
-            mitigated = (not after.empty) and bool((after["high"] >= mt).any())
+        else:
+            ob_open = float(df["open"].iloc[first_i])
+            body_top = float(ob_slice["close"].max())
+            body_bottom = min(ob_open, float(ob_slice["open"].min()))
+            mt = (body_top + body_bottom) / 2.0
+            after_ob = df.iloc[i + 2 :]
+            invalidated = (not after_ob.empty) and bool((after_ob["close"] > ob_high).any())
+            mitigated = (not after_ob.empty) and bool((after_ob["high"] >= mt).any())
+            has_imbalance = any(has_local_fvg(df, k, "BEARISH") for k in range(i + 1, min(len(df), break_idx + 2)))
             if not invalidated and not mitigated:
                 return {
                     "type": "Bearish OB",
-                    "bar_idx": i,
+                    "bar_idx": first_i,
+                    "candles_in_series": i - first_i + 1,
+                    "open": round(ob_open, 2),
                     "low": round(ob_low, 2),
                     "high": round(ob_high, 2),
                     "mean_threshold": round(mt, 2),
-                    "time": str(c["datetime"]),
+                    "has_imbalance": has_imbalance,
+                    "time": str(df["datetime"].iloc[first_i]),
                 }
+        break
     return None
 
 
@@ -692,7 +887,6 @@ def analyze_setup(
         result["note"] = "HTF (4H/1H) bias not aligned."
         return result
 
-    # 1H Dealing Range & Premium/Discount reference
     h1_eq = h1_s["dealing_range"]["equilibrium"]
     pd_zone = h1_s["dealing_range"]["current_zone"]
     in_valid_pd = (direction == "BUY" and pd_zone == "DISCOUNT") or (direction == "SELL" and pd_zone == "PREMIUM")
@@ -703,19 +897,17 @@ def analyze_setup(
     pools = detect_liquidity_pools(ltf, ltf_s["highs"], ltf_s["lows"])
     sweep = detect_liquidity_sweep(ltf, direction, pools, ltf_s["highs"], ltf_s["lows"], lookback_bars=18)
 
-    # Fresh LTF structure break in HTF direction within last 12 bars
+    # Fresh LTF break (accepts both External BOS/MSS and Internal iMSS ending an HTF pullback)
     recent_break = None
-    for ev in reversed(ltf_s["events"]):
+    for ev in reversed(ltf_s["internal_events"]):
         if ev["direction"] == direction and (len(ltf) - 1 - ev["bar_idx"]) <= 12:
             recent_break = ev
             break
 
-    # Causal post-sweep break (must occur ON or AFTER the sweep)
     post_sweep_break = (
         recent_break if (sweep and recent_break and recent_break["bar_idx"] >= sweep["sweep_idx"]) else None
     )
 
-    # General fresh FVG/iFVG (for diagnostics) + strictly causal post-sweep FVG/iFVG (for sweep strategies)
     fvg, ifvg = find_unmitigated_fvg_and_ifvg(ltf, direction, min_bar_idx=2, max_bars_back=30)
     post_sweep_fvg, post_sweep_ifvg = (
         find_unmitigated_fvg_and_ifvg(ltf, direction, min_bar_idx=sweep["sweep_idx"], max_bars_back=30)
@@ -723,27 +915,26 @@ def analyze_setup(
         else (None, None)
     )
 
-    cisd = detect_cisd(ltf, direction, sweep["sweep_idx"]) if sweep else None
+    cisd = detect_cisd(ltf, direction, sweep["extreme_idx"]) if sweep else None
     ob = find_order_block(ltf, direction, recent_break["bar_idx"]) if recent_break else None
     atr = float(ltf["atr"].iloc[-1]) or 1.5
     ote = calc_ote_zone(direction, ltf_s["dealing_range"]["low"], ltf_s["dealing_range"]["high"])
 
-    # Evaluate enabled strategies (highest priority wins to avoid risk overlap)
     triggered = []
     rejection_notes = []
 
-    # Strategy 1: Sweep -> MSS/BOS -> Post-Sweep Fresh FVG/iFVG (Entry in 1H Discount/Premium)
-    if ENABLE_STRAT_SWEEP_MSS_FVG and sweep and post_sweep_break and (post_sweep_fvg or post_sweep_ifvg):
+    # Strategy 1: Sweep -> Post-Sweep MSS/BOS/iMSS (or Displaced CISD) -> Fresh Post-Sweep FVG/iFVG
+    if ENABLE_STRAT_SWEEP_MSS_FVG and sweep and (post_sweep_break or (cisd and cisd["displaced"])) and (post_sweep_fvg or post_sweep_ifvg):
         pd_array = post_sweep_fvg or post_sweep_ifvg
         if _entry_in_valid_pd(pd_array["ce"]):
             plan, err = build_trade_plan(direction, pd_array["ce"], sweep["swept_extreme"], atr, last_close, h4_s)
             if plan:
-                triggered.append(("ICT Sweep + MSS/BOS + FVG", pd_array, plan))
+                triggered.append(("ICT Sweep + MSS/CISD + FVG", pd_array, plan))
             elif err:
                 rejection_notes.append(err)
 
-    # Strategy 2: Displacement BOS/MSS + Fresh Order Block Mitigation (Entry in 1H Discount/Premium)
-    if ENABLE_STRAT_OB_MITIGATION and recent_break and recent_break["displacement"] and ob:
+    # Strategy 2: Displacement Break + Fresh Imbalanced Order Block Mitigation
+    if ENABLE_STRAT_OB_MITIGATION and recent_break and recent_break["displacement"] and ob and ob["has_imbalance"]:
         if _entry_in_valid_pd(ob["mean_threshold"]):
             sl_anchor = ob["low"] if direction == "BUY" else ob["high"]
             plan, err = build_trade_plan(direction, ob["mean_threshold"], sl_anchor, atr, last_close, h4_s)
