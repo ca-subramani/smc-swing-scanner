@@ -171,14 +171,17 @@ def run_live_scan(ignore_killzone: bool = False) -> None:
     last_price = float(ltf["close"].iloc[-1])
 
     result = analyze_setup(h4, h1, ltf, ignore_killzone=ignore_killzone)
-    if not result.get("setup_valid"):
-        print("No valid setup on this candle close — sending status update to Telegram:")
-        print(json.dumps(result, indent=2))
-        send_alert(format_status_update(result, last_price))
-        return
+chart_path = render_market_chart(h4, h1, ltf, result)
 
-    brief = explain_signal(result)
-    send_alert(brief)
+if not result.get("setup_valid"):
+    status_msg = format_status_update(result, last_price)
+    send_photo(chart_path, caption=status_msg)
+    return
+
+brief = explain_signal(result)
+send_photo(chart_path, caption=f"<b>🟡 {result['strategy_name']} · {result['order_type']}</b>")
+send_alert(brief)
+
 
 
 if __name__ == "__main__":
