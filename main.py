@@ -1,5 +1,3 @@
-from notifier import send_alert, send_photo
-from chart_renderer import render_market_chart
 from __future__ import annotations
 import html
 import sys
@@ -7,7 +5,8 @@ import json
 from data_fetcher import fetch_closed_candles
 from smc_engine import ENTRY_TF, H4_CANDLES, H1_CANDLES, LTF_CANDLES, analyze_setup
 from ai_explainer import explain_signal
-from notifier import send_alert
+from notifier import send_alert, send_document
+from chart_renderer import render_market_chart
 
 DIVIDER = "──────────────────"
 
@@ -53,7 +52,6 @@ def format_status_update(result: dict, last_price: float) -> str:
         DIVIDER,
     ]
 
-    # Outside Killzone -> show clean standby schedule instead of empty N/A fields
     if not h4 and not h1:
         lines.extend([
             "",
@@ -137,19 +135,20 @@ def format_status_update(result: dict, last_price: float) -> str:
 def run_test_mode() -> None:
     sample_setup = {
         "setup_valid": True,
-        "strategy_name": "ICT Sweep + MSS/BOS + FVG",
+        "strategy_name": "ICT Sweep + MSS/CISD + FVG",
         "symbol": "XAU/USD",
         "entry_tf": "15min",
         "candle_time_utc": "2026-12-22 12:30:00+00:00",
         "killzone": "NewYork",
         "direction": "SELL",
+        "order_type": "SELL LIMIT",
         "entry": 3602.50,
         "stop_loss": 3609.20,
         "tp1": 3589.10,
         "tp2": 3560.00,
         "risk_points": 6.70,
         "rr_tp1": 2.0,
-        "position_sizing": {"account_balance": 1000.0, "max_risk_pct": 0.45, "recommended_lot_size": 0.01, "est_dollar_risk": 6.70},
+        "position_sizing": {"account_balance": 20000.0, "max_risk_pct": 0.45, "recommended_lot_size": 0.13, "est_dollar_risk": 87.10},
         "h4_bias": {"bias": "BEARISH", "last_high": 3687.86, "last_low": 3628.54, "reason": "Latest BOS (SELL)"},
         "h1_bias": {"bias": "BEARISH", "last_high": 3630.03, "last_low": 3612.19, "reason": "Latest BOS (SELL)"},
         "liquidity_sweep": {"pool": "Asian High (BSL)", "level": 3607.80, "swept_extreme": 3608.50},
@@ -171,17 +170,21 @@ def run_live_scan(ignore_killzone: bool = False) -> None:
     last_price = float(ltf["close"].iloc[-1])
 
     result = analyze_setup(h4, h1, ltf, ignore_killzone=ignore_killzone)
-chart_path = render_market_chart(h4, h1, ltf, result)
+    chart_path = render_market_chart(h4, h1, ltf, result, bars_to_show=100)
 
-if not result.get("setup_valid"):
-    status_msg = format_status_update(result, last_price)
-    send_photo(chart_path, caption=status_msg)
-    return
+    if not result.get("setup_valid"):
+        print("No valid setup on this candle close — sending lossless PNG + status update to Telegram:")
+        print(json.dumps(result, indent=2))
+        status_msg = format_status_update(result, last_price)
+        send_document(chart_path, caption=status_msg)
+        return
 
-brief = explain_signal(result)
-send_photo(chart_path, caption=f"<b>🟡 {result['strategy_name']} · {result['order_type']}</b>")
-send_alert(brief)
-
+    brief = explain_signal(result)
+    send_document(
+        chart_path,
+        caption=f"<b>🟡 {result['strategy_name']} · {result.get('order_type', result['direction'])}</b>",
+    )
+    send_alert(brief)
 
 
 if __name__ == "__main__":
