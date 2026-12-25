@@ -37,9 +37,18 @@ MIN_LOT_SIZE = 0.01
 REJECT_IF_BELOW_MIN_LOT = True
 
 # === Strategy Toggles (True = Enabled, False = Disabled) ===
-ENABLE_STRAT_SWEEP_MSS_FVG = True
-ENABLE_STRAT_OB_MITIGATION = True
-ENABLE_STRAT_ASIAN_JUDAS = True
+ENABLE_STRAT_SWEEP_MSS_FVG = False
+ENABLE_STRAT_OB_MITIGATION = False
+ENABLE_STRAT_ASIAN_JUDAS = False
+ENABLE_STRAT_BRO = True
+
+# === BRO Strategy Settings (1H Levels -> 15M Watch, mirrored from Pine Script) ===
+BRO_SWING_OB_LEN = 50
+BRO_MAX_SWING_OBS = 3
+BRO_MAX_SWING_FVGS = 3
+BRO_FVG_MIN_ATR_MULT = 0.5
+BRO_LIQ_SWING_LEN = 20
+BRO_MAX_LIQ_LEVELS = 3
 
 # DST-proof ICT Killzones in New York local time (auto-adjusts EST/EDT year-round)
 try:
@@ -845,6 +854,296 @@ def build_trade_plan(
     }, None
 
 
+def detect_bro_1h_levels(h1_raw: pd.DataFrame) -> dict:
+    """
+    BRO Strategy 1H Level Marker (mirrored from Pine Script Strategy 1):
+      - PDH / PDL (NY 17:00 rollover)
+      - Swing High (BSL) / Swing Low (SSL) via pivot length BRO_LIQ_SWING_LEN (20)
+      - Swing Order Blocks (OB+ / OB-) via leg structure BRO_SWING_OB_LEN (50) + ATR(200) volatility guard
+      - Swing Fair Value Gaps (FVG+ / FVG-) via ATR(14) * 0.5 min gap, Close-mitigated
+    """
+    df = prepare_df(h1_raw)
+    n = len(df)
+    if n < 10:
+        return {"pdh": None, "pdl": None, "bsl": [], "ssl": [], "swing_obs": [], "bull_fvgs": [], "bear_fvgs": []}
+
+    # 1. PDH / PDL
+    dt_series = df["datetime"].dt.tz_convert(NY_TZ) if NY_TZ is not None else df["datetime"]
+    trading_days = (dt_series + pd.Timedelta(hours=7)).dt.date if NY_TZ is not None else dt_series.dt.date
+    unique_days = sorted(trading_days.unique())
+    pdh, pdl = None, None
+    if len(unique_days) >= 2:
+        prev_df = df[trading_days == unique_days[-2]]
+        if not prev_df.empty:
+            pdh = round(float(prev_df["high"].max()), 2)
+            pdl = round(float(prev_df["low"].min()), 2)
+
+    # Volatility-filtered parsed highs/lows (exact Pine ATR 200 filter)
+    prev_close = df["close"].shift(1)
+    tr = pd.concat(
+        [df["high"] - df["low"], (df["high"] - prev_close).abs(), (df["low"] - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr200 = tr.ewm(alpha=1.0 / 200.0, adjust=False).mean()
+    high_vol = (df["high"] - df["low"]) >= (2.0 * atr200)
+    parsed_highs = df["low"].where(high_vol, df["high"]).tolist()
+    parsed_lows = df["high"].where(high_vol, df["low"]).tolist()
+    highs_l = df["high"].tolist()
+    lows_l = df["low"].tolist()
+    closes_l = df["close"].tolist()
+    opens_l = df["open"].tolist()
+    atrs14 = df["atr"].tolist()
+    times_l = [str(t) for t in df["datetime"]]
+
+    # 2. Swing Order Blocks (exact Pine leg() structure)
+    ob_len = BRO_SWING_OB_LEN
+    cur_leg = 0
+    prev_leg = 0
+    sw_high = {"level": None, "crossed": False, "idx": 0}
+    sw_low = {"level": None, "crossed": False, "idx": 0}
+    swing_obs: list[dict] = []
+
+    if n > ob_len + 1:
+        for i in range(ob_len, n):
+            prev_leg = cur_leg
+            win_h = max(highs_l[i - ob_len + 1 : i + 1])
+            win_l = min(lows_l[i - ob_len + 1 : i + 1])
+            if highs_l[i - ob_len] > win_h:
+                cur_leg = 0  # BEARISH_LEG
+            elif lows_l[i - ob_len] < win_l:
+                cur_leg = 1  # BULLISH_LEG
+
+            leg_chg = cur_leg - prev_leg
+            if leg_chg == 1:
+                sw_low = {"level": lows_l[i - ob_len], "crossed": False, "idx": i - ob_len}
+            elif leg_chg == -1:
+                sw_high = {"level": highs_l[i - ob_len], "crossed": False, "idx": i - ob_len}
+
+            c = closes_l[i]
+            prev_c = closes_l[i - 1]
+            h = highs_l[i]
+            l = lows_l[i]
+
+            if sw_high["level"] is not None and not sw_high["crossed"] and prev_c <= sw_high["level"] and c > sw_high["level"]:
+                sw_high["crossed"] = True
+                start_i = max(0, sw_high["idx"])
+                if i > start_i:
+                    sl_arr = parsed_lows[start_i:i]
+                    p_idx = start_i + sl_arr.index(min(sl_arr))
+                    swing_obs.insert(0, {
+                        "type": "OB+",
+                        "bias": "BULLISH",
+                        "bar_high": round(float(parsed_highs[p_idx]), 2),
+                        "bar_low": round(float(parsed_lows[p_idx]), 2),
+                        "time": times_l[p_idx],
+                    })
+                    if len(swing_obs) > 100:
+                        swing_obs.pop()
+
+            if sw_low["level"] is not None and not sw_low["crossed"] and prev_c >= sw_low["level"] and c < sw_low["level"]:
+                sw_low["crossed"] = True
+                start_i = max(0, sw_low["idx"])
+                if i > start_i:
+                    sl_arr = parsed_highs[start_i:i]
+                    p_idx = start_i + sl_arr.index(max(sl_arr))
+                    swing_obs.insert(0, {
+                        "type": "OB-",
+                        "bias": "BEARISH",
+                        "bar_high": round(float(parsed_highs[p_idx]), 2),
+                        "bar_low": round(float(parsed_lows[p_idx]), 2),
+                        "time": times_l[p_idx],
+                    })
+                    if len(swing_obs) > 100:
+                        swing_obs.pop()
+
+            # High/Low mitigation (matches Pine default obMitigationInput = 'High/Low')
+            swing_obs = [
+                ob for ob in swing_obs
+                if not ((ob["bias"] == "BEARISH" and h > ob["bar_high"]) or (ob["bias"] == "BULLISH" and l < ob["bar_low"]))
+            ]
+
+    # 3. Swing Fair Value Gaps (Close mitigation, ATR14 * 0.5)
+    bull_fvgs: list[dict] = []
+    bear_fvgs: list[dict] = []
+    for i in range(2, n):
+        min_gap = (atrs14[i] or 1.0) * BRO_FVG_MIN_ATR_MULT
+        if lows_l[i] > highs_l[i - 2] and closes_l[i - 1] > opens_l[i - 1] and (lows_l[i] - highs_l[i - 2]) >= min_gap:
+            bull_fvgs.insert(0, {
+                "type": "FVG+",
+                "bias": "BULLISH",
+                "top": round(float(lows_l[i]), 2),
+                "btm": round(float(highs_l[i - 2]), 2),
+                "time": times_l[i - 1],
+            })
+            if len(bull_fvgs) > 50:
+                bull_fvgs.pop()
+        if highs_l[i] < lows_l[i - 2] and closes_l[i - 1] < opens_l[i - 1] and (lows_l[i - 2] - highs_l[i]) >= min_gap:
+            bear_fvgs.insert(0, {
+                "type": "FVG-",
+                "bias": "BEARISH",
+                "top": round(float(lows_l[i - 2]), 2),
+                "btm": round(float(highs_l[i]), 2),
+                "time": times_l[i - 1],
+            })
+            if len(bear_fvgs) > 50:
+                bear_fvgs.pop()
+
+        c = closes_l[i]
+        bull_fvgs = [z for z in bull_fvgs if not (c < z["btm"])]
+        bear_fvgs = [z for z in bear_fvgs if not (c > z["top"])]
+
+    # 4. Swing Liquidity Highs (BSL) / Lows (SSL) via pivot length BRO_LIQ_SWING_LEN
+    liq_len = BRO_LIQ_SWING_LEN
+    bsl_levels: list[dict] = []
+    ssl_levels: list[dict] = []
+    if n > (2 * liq_len + 1):
+        for i in range(liq_len, n - liq_len):
+            piv_h = highs_l[i]
+            if piv_h >= max(highs_l[i - liq_len : i + liq_len + 1]):
+                after_closes = closes_l[i + liq_len + 1 :]
+                if not any(cc > piv_h for cc in after_closes):
+                    bsl_levels.insert(0, {"price": round(float(piv_h), 2), "time": times_l[i], "bias": "BEARISH"})
+            piv_l = lows_l[i]
+            if piv_l <= min(lows_l[i - liq_len : i + liq_len + 1]):
+                after_closes = closes_l[i + liq_len + 1 :]
+                if not any(cc < piv_l for cc in after_closes):
+                    ssl_levels.insert(0, {"price": round(float(piv_l), 2), "time": times_l[i], "bias": "BULLISH"})
+
+    return {
+        "pdh": pdh,
+        "pdl": pdl,
+        "bsl": bsl_levels[:BRO_MAX_LIQ_LEVELS],
+        "ssl": ssl_levels[:BRO_MAX_LIQ_LEVELS],
+        "swing_obs": swing_obs[:BRO_MAX_SWING_OBS],
+        "bull_fvgs": bull_fvgs[:BRO_MAX_SWING_FVGS],
+        "bear_fvgs": bear_fvgs[:BRO_MAX_SWING_FVGS],
+    }
+
+
+def evaluate_bro_strategy(h1_raw: pd.DataFrame, ltf_raw: pd.DataFrame) -> dict:
+    """
+    Evaluates BRO Strategy: marks 1H levels (PDH/PDL, Swing BSL/SSL, Swing OB, Swing FVG)
+    and checks the latest closed 15M candle for body Close Cross or Wick Sweep.
+    """
+    levels = detect_bro_1h_levels(h1_raw)
+    ltf = prepare_df(ltf_raw)
+    if len(ltf) < 2:
+        return {
+            "strategy_name": "BRO Strategy",
+            "triggered": False,
+            "bias": "● NEUTRAL",
+            "killzone": None,
+            "in_killzone": False,
+            "price": None,
+            "candle_time_utc": "",
+            "events": [],
+            "levels_1h": levels,
+        }
+
+    bar = ltf.iloc[-1]
+    prev_close = float(ltf["close"].iloc[-2])
+    o, h, l, c = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+    ts = str(bar["datetime"])
+    killzone = get_active_killzone(bar["datetime"])
+
+    events: list[dict] = []
+    has_bull = False
+    has_bear = False
+
+    def _emit(label: str, ev_type: str, price_val: float, direction: str) -> None:
+        nonlocal has_bull, has_bear
+        events.append({
+            "label": label,
+            "type": ev_type,
+            "price": round(float(price_val), 2),
+            "direction": direction,
+        })
+        if direction == "BULLISH":
+            has_bull = True
+        else:
+            has_bear = True
+
+    # 1. PDH / PDL
+    pdh, pdl = levels["pdh"], levels["pdl"]
+    if pdh is not None:
+        if c > pdh and prev_close <= pdh:
+            _emit("PDH Cross ▲", "CLOSE", pdh, "BULLISH")
+        elif h > pdh and c <= pdh:
+            _emit("PDH Sweep ▼", "SWEEP", pdh, "BEARISH")
+    if pdl is not None:
+        if c < pdl and prev_close >= pdl:
+            _emit("PDL Cross ▼", "CLOSE", pdl, "BEARISH")
+        elif l < pdl and c >= pdl:
+            _emit("PDL Sweep ▲", "SWEEP", pdl, "BULLISH")
+
+    # 2. 1H Swing High (BSL) / Swing Low (SSL)
+    for lv in levels["bsl"]:
+        px = lv["price"]
+        if c > px and prev_close <= px:
+            _emit("BSL Cross ▲", "CLOSE", px, "BULLISH")
+        elif h > px and c <= px:
+            _emit("BSL Sweep ▼", "SWEEP", px, "BEARISH")
+
+    for lv in levels["ssl"]:
+        px = lv["price"]
+        if c < px and prev_close >= px:
+            _emit("SSL Cross ▼", "CLOSE", px, "BEARISH")
+        elif l < px and c >= px:
+            _emit("SSL Sweep ▲", "SWEEP", px, "BULLISH")
+
+    # 3. 1H Swing Order Blocks
+    for ob in levels["swing_obs"]:
+        ob_h, ob_l = ob["bar_high"], ob["bar_low"]
+        if ob["bias"] == "BEARISH":
+            if c > ob_h and prev_close <= ob_h:
+                _emit("Swing OB Cross ▲", "CLOSE", ob_h, "BULLISH")
+            elif h > ob_l and c <= ob_h:
+                _emit("Swing OB Sweep ▼", "SWEEP", ob_l, "BEARISH")
+        else:
+            if c < ob_l and prev_close >= ob_l:
+                _emit("Swing OB Cross ▼", "CLOSE", ob_l, "BEARISH")
+            elif l < ob_h and c >= ob_l:
+                _emit("Swing OB Sweep ▲", "SWEEP", ob_h, "BULLISH")
+
+    # 4. 1H Swing Fair Value Gaps
+    for z in levels["bull_fvgs"]:
+        if c < z["btm"] and prev_close >= z["btm"]:
+            _emit("Swing FVG Cross ▼", "CLOSE", z["btm"], "BEARISH")
+        elif l < z["top"] and c >= z["btm"]:
+            _emit("Swing FVG Sweep ▲", "SWEEP", z["top"], "BULLISH")
+
+    for z in levels["bear_fvgs"]:
+        if c > z["top"] and prev_close <= z["top"]:
+            _emit("Swing FVG Cross ▲", "CLOSE", z["top"], "BULLISH")
+        elif h > z["btm"] and c <= z["top"]:
+            _emit("Swing FVG Sweep ▼", "SWEEP", z["btm"], "BEARISH")
+
+    if has_bull and not has_bear:
+        bias_txt = "▲ BULLISH"
+    elif has_bear and not has_bull:
+        bias_txt = "▼ BEARISH"
+    elif has_bull and has_bear:
+        bias_txt = "● MIXED"
+    else:
+        bias_txt = "● NEUTRAL"
+
+    return {
+        "strategy_name": "BRO Strategy",
+        "triggered": bool(events),
+        "bias": bias_txt,
+        "killzone": killzone,
+        "in_killzone": bool(killzone),
+        "price": round(c, 2),
+        "candle_time_utc": ts,
+        "open": round(o, 2),
+        "high": round(h, 2),
+        "low": round(l, 2),
+        "close": round(c, 2),
+        "events": events,
+        "levels_1h": levels,
+    }
+
+
 def analyze_setup(
     h4: pd.DataFrame,
     h1: pd.DataFrame,
@@ -867,6 +1166,9 @@ def analyze_setup(
         "candle_time_utc": str(latest_ts),
         "killzone": killzone or "Outside Killzone",
     }
+
+    if ENABLE_STRAT_BRO:
+        result["bro_strategy"] = evaluate_bro_strategy(h1, ltf)
 
     if not killzone and not ignore_killzone:
         result["note"] = "Not inside London (02-05 NY) or New York (07-10 NY) Killzone."

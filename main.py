@@ -3,10 +3,18 @@ import html
 import sys
 import json
 from data_fetcher import fetch_closed_candles
-from smc_engine import ENTRY_TF, H4_CANDLES, H1_CANDLES, LTF_CANDLES, analyze_setup
+from smc_engine import (
+    ENTRY_TF,
+    H4_CANDLES,
+    H1_CANDLES,
+    LTF_CANDLES,
+    ENABLE_STRAT_BRO,
+    analyze_setup,
+    evaluate_bro_strategy,
+)
 from ai_explainer import explain_signal
 from notifier import send_alert, send_document
-from chart_renderer import render_market_chart
+from chart_renderer import render_market_chart, render_bro_chart
 
 DIVIDER = "────────────────────"
 
@@ -157,6 +165,53 @@ def format_status_update(result: dict, last_price: float) -> str:
     return "\n".join(lines)
 
 
+def format_bro_alert(bro: dict) -> str:
+    """Spacious, single-column Telegram HTML alert for BRO Strategy with Killzone status."""
+    ts = (bro.get("candle_time_utc") or "")[11:16] or "--:--"
+    price = _fmt_price(bro.get("price"))
+    bias = html.escape(bro.get("bias", "● NEUTRAL"))
+    raw_kz = bro.get("killzone")
+    if raw_kz == "NewYork":
+        session = "New York"
+        kz_status = "YES ✓ (New York)"
+    elif raw_kz == "London":
+        session = "London"
+        kz_status = "YES ✓ (London)"
+    else:
+        session = "Outside Killzone"
+        kz_status = "NO (Outside Killzone)"
+
+    event_lines = [
+        f"{html.escape(e['label'])}  =  ✓ ({_fmt_price(e['price'])})"
+        for e in (bro.get("events") or [])
+    ]
+    events_block = "\n\n".join(event_lines) if event_lines else "None"
+
+    return "\n".join([
+        "<b>◈  XAU/USD  ·  BRO STRATEGY</b>",
+        "",
+        "<pre>"
+        f"Price    =  {price}\n\n"
+        f"Bias     =  {bias}\n\n"
+        f"Session  =  {html.escape(session)}\n\n"
+        f"Killzone =  {html.escape(kz_status)}\n\n"
+        f"Time     =  {ts} UTC"
+        "</pre>",
+        "",
+        DIVIDER,
+        "",
+        "<b>▸  1H LEVEL EVENTS (15M)</b>",
+        "",
+        f"<pre>{events_block}</pre>",
+        "",
+        DIVIDER,
+        "",
+        "<b>▸  STATUS</b>",
+        "",
+        "◎  Event Confirmed",
+    ])
+
+
 def run_test_mode() -> None:
     sample_setup = {
         "setup_valid": True,
@@ -188,28 +243,24 @@ def run_test_mode() -> None:
 
 
 def run_live_scan(ignore_killzone: bool = False) -> None:
-    print(f"Fetching XAU/USD candles (4h={H4_CANDLES}, 1h={H1_CANDLES}, {ENTRY_TF}={LTF_CANDLES})...")
-    h4 = fetch_closed_candles("XAU/USD", "4h", outputsize=H4_CANDLES)
+    print(f"Fetching XAU/USD candles (1h={H1_CANDLES}, {ENTRY_TF}={LTF_CANDLES})...")
     h1 = fetch_closed_candles("XAU/USD", "1h", outputsize=H1_CANDLES)
     ltf = fetch_closed_candles("XAU/USD", ENTRY_TF, outputsize=LTF_CANDLES)
-    last_price = float(ltf["close"].iloc[-1])
 
-    result = analyze_setup(h4, h1, ltf, ignore_killzone=ignore_killzone)
-    chart_path = render_market_chart(h4, h1, ltf, result, bars_to_show=100)
-
-    if not result.get("setup_valid"):
-        print("No valid setup on this candle close — sending lossless PNG + status update to Telegram:")
-        print(json.dumps(result, indent=2))
-        status_msg = format_status_update(result, last_price)
-        send_document(chart_path, caption=status_msg)
+    # BRO Strategy only: watch 1H levels on every 15M candle close (other Telegram alerts disabled)
+    if ENABLE_STRAT_BRO:
+        bro = evaluate_bro_strategy(h1, ltf)
+        if bro.get("triggered"):
+            bro_chart_path = render_bro_chart(h1, ltf, bro, bars_to_show=100)
+            bro_msg = format_bro_alert(bro)
+            print("BRO Strategy triggered — sending lossless PNG + alert to Telegram:")
+            print(json.dumps(bro, indent=2))
+            send_document(bro_chart_path, caption=bro_msg)
+        else:
+            print("BRO Strategy: No 1H level close or sweep on this 15M candle.")
         return
 
-    brief = explain_signal(result)
-    send_document(
-        chart_path,
-        caption=f"<b>◈  {result['strategy_name']}  ·  {result.get('order_type', result['direction'])}</b>",
-    )
-    send_alert(brief)
+    print("BRO Strategy is disabled; no Telegram notifications sent.")
 
 
 if __name__ == "__main__":
